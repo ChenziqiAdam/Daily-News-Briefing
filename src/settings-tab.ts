@@ -1,4 +1,4 @@
-import { App, PluginSettingTab, Setting, Notice, SecretComponent } from 'obsidian';
+import { App, PluginSettingTab, Setting, Notice, SecretComponent, setIcon } from 'obsidian';
 import type { BriefingPresetId, DailyNewsSettings } from './types';
 import type DailyNewsPlugin from '../main';
 import { NewsProviderFactory } from './providers/news-provider-factory';
@@ -22,6 +22,14 @@ import { STRINGS } from './i18n';
 /** Names of the settings whose value has type T. */
 type KeysOf<T> = { [K in keyof DailyNewsSettings]: DailyNewsSettings[K] extends T ? K : never }[keyof DailyNewsSettings];
 
+const SETTINGS_PAGES = [
+    { id: 'briefing', label: 'Briefing', icon: 'newspaper' },
+    { id: 'providers', label: 'Providers', icon: 'plug' },
+    { id: 'notes', label: 'Notes & schedule', icon: 'calendar-days' },
+    { id: 'advanced', label: 'Advanced', icon: 'sliders-horizontal' },
+] as const;
+type SettingsPage = typeof SETTINGS_PAGES[number]['id'];
+
 /** API section shown for the model that writes the briefing. */
 const MODEL_SECTIONS: Record<ModelKind, { heading: string; keyDesc: string; key: KeysOf<string>; model: KeysOf<string>; defaultModel: string; placeholder: string }> = {
     gemini: { heading: 'Gemini API', keyDesc: 'Select the Google Gemini API key from Obsidian Secret Storage', key: 'geminiApiKey', model: 'geminiModel', defaultModel: GEMINI_SUMMARY_MODEL_NAME, placeholder: 'Leave blank for the mode-specific default' },
@@ -34,7 +42,7 @@ const MODEL_SECTIONS: Record<ModelKind, { heading: string; keyDesc: string; key:
 
 export class DailyNewsSettingTab extends PluginSettingTab {
     plugin: DailyNewsPlugin;
-    showAdvanced = false;
+    private page: SettingsPage = 'briefing';
     showMetadataDetails = false;
     showTemplatePlaceholders = false;
 
@@ -57,18 +65,29 @@ export class DailyNewsSettingTab extends PluginSettingTab {
     private async store<K extends keyof DailyNewsSettings>(key: K, value: DailyNewsSettings[K], refresh = false): Promise<void> {
         this.config[key] = value;
         await this.plugin.saveSettings();
-        if (refresh) this.display();
+        if (refresh) {
+            const active = this.containerEl.ownerDocument.activeElement;
+            const restoreFocus = active && this.containerEl.contains(active) && active.closest(`[data-setting="${key}"]`);
+            this.display();
+            if (restoreFocus) {
+                this.containerEl.querySelector<HTMLElement>(`[data-setting="${key}"] select, [data-setting="${key}"] [tabindex]`)?.focus();
+            }
+        }
     }
 
     private addToggle(el: HTMLElement, key: KeysOf<boolean>, name: string, desc: string, refresh = false): Setting {
-        return new Setting(el).setName(name).setDesc(desc)
+        const setting = new Setting(el).setName(name).setDesc(desc)
             .addToggle(toggle => toggle.setValue(this.config[key]).onChange(value => this.store(key, value, refresh)));
+        setting.settingEl.dataset.setting = key;
+        return setting;
     }
 
     private addDropdown<K extends KeysOf<string>>(el: HTMLElement, key: K, name: string, desc: string, options: Record<string, string>, refresh = false): Setting {
-        return new Setting(el).setName(name).setDesc(desc)
+        const setting = new Setting(el).setName(name).setDesc(desc)
             .addDropdown(dropdown => dropdown.addOptions(options).setValue(this.config[key] as string)
                 .onChange(value => this.store(key, value as DailyNewsSettings[K], refresh)));
+        setting.settingEl.dataset.setting = key;
+        return setting;
     }
 
     private addSlider(el: HTMLElement, key: KeysOf<number>, name: string, desc: string, min: number, max: number, step: number): Setting {
@@ -92,39 +111,25 @@ export class DailyNewsSettingTab extends PluginSettingTab {
     }
 
     private createSection(containerEl: HTMLElement, title: string, description?: string): HTMLElement {
-        const section = containerEl.createDiv('settings-section');
-        new Setting(section).setName(title).setHeading();
+        const section = containerEl.createEl('section', { cls: 'dnb-settings-section' });
+        const heading = section.createDiv('dnb-settings-heading');
+        heading.createEl('h3', { text: title });
         if (description) {
-            section.createEl('p', {text: description, cls: 'settings-section-description'});
+            heading.createEl('p', { text: description });
         }
         return section;
     }
 
     private addSubheading(el: HTMLElement, text: string): void {
-        el.createDiv({text, cls: 'setting-item-heading'});
+        el.createEl('h4', { text, cls: 'dnb-settings-subheading' });
     }
 
     private createCollapsible(containerEl: HTMLElement, title: string, isExpanded: boolean, onToggle: (expanded: boolean) => void): HTMLElement {
-        const header = containerEl.createDiv('collapsible-header');
-        const icon = header.createSpan({ text: '▶', cls: 'collapsible-icon' });
-        if (isExpanded) {
-            icon.addClass('expanded');
-        }
-        header.createSpan({ text: title });
-
-        const content = containerEl.createDiv('collapsible-content');
-        if (!isExpanded) {
-            content.addClass('is-collapsed');
-        }
-
-        header.addEventListener('click', () => {
-            isExpanded = !isExpanded;
-            icon.toggleClass('expanded', isExpanded);
-            content.toggleClass('is-collapsed', !isExpanded);
-            onToggle(isExpanded);
-        });
-
-        return content;
+        const details = containerEl.createEl('details', { cls: 'dnb-settings-details' });
+        details.open = isExpanded;
+        details.createEl('summary', { text: title });
+        details.addEventListener('toggle', () => onToggle(details.open));
+        return details.createDiv('dnb-settings-details-content');
     }
 
     // ----- Actions -----
@@ -176,56 +181,99 @@ export class DailyNewsSettingTab extends PluginSettingTab {
     display(): void {
         const {containerEl} = this;
         containerEl.empty();
+        const layout = containerEl.createDiv('dnb-settings');
+        const header = layout.createDiv('dnb-settings-header');
+        header.createEl('h2', { text: 'Daily News Briefing' });
+        const generate = header.createEl('button', { text: 'Generate now', cls: 'mod-cta' });
+        generate.addEventListener('click', async () => {
+            generate.disabled = true;
+            generate.setText('Generating…');
+            try {
+                await this.plugin.generateDailyNews();
+            } finally {
+                generate.disabled = false;
+                generate.setText('Generate now');
+            }
+        });
 
-        this.renderPresets(containerEl);
-        this.renderPipeline(containerEl);
-        this.renderApi(containerEl);
-        this.renderNews(containerEl);
-        this.renderLimits(containerEl);
-        this.renderSchedule(containerEl);
-        this.renderMetadata(containerEl);
-        this.renderTemplate(containerEl);
-        this.renderAdvanced(containerEl);
+        const navigation = layout.createEl('nav', { cls: 'dnb-settings-nav', attr: { 'aria-label': 'Daily News Briefing settings' } });
+        const content = layout.createDiv('dnb-settings-page');
+        SETTINGS_PAGES.forEach(({ id, label, icon }) => {
+            const button = navigation.createEl('button', { attr: { 'aria-pressed': String(this.page === id) } });
+            setIcon(button.createSpan({ attr: { 'aria-hidden': 'true' } }), icon);
+            button.createSpan({ text: label });
+            button.addEventListener('click', () => {
+                navigation.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
+                button.setAttribute('aria-pressed', 'true');
+                this.page = id;
+                this.renderPage(content);
+            });
+        });
+        this.renderPage(content);
+    }
+
+    private renderPage(content: HTMLElement): void {
+        content.empty();
+        switch (this.page) {
+            case 'briefing':
+                this.renderPresets(content);
+                this.renderNews(content);
+                break;
+            case 'providers':
+                this.renderPipeline(content);
+                this.renderApi(content);
+                break;
+            case 'notes':
+                this.renderSchedule(content);
+                this.renderTemplate(content);
+                this.renderMetadata(content);
+                break;
+            case 'advanced':
+                this.renderLimits(content);
+                this.renderAdvanced(content);
+                this.renderLegacyKeys(content);
+                break;
+        }
     }
 
     private renderPresets(containerEl: HTMLElement): void {
-        const section = this.createSection(containerEl, 'Briefing Presets', 'Start from a user goal, then edit topics and settings as needed');
+        const section = this.createSection(containerEl, 'Briefing preset');
 
         const currentPreset = this.config.briefingPreset || 'none';
         const preset = currentPreset !== 'none' ? BRIEFING_PRESETS[currentPreset] : undefined;
         const options: Record<string, string> = { none: 'None / Custom' };
         Object.values(BRIEFING_PRESETS).forEach(definition => { options[definition.id] = definition.name; });
 
-        new Setting(section)
+        const presetSetting = new Setting(section)
             .setName('Preset')
             .setDesc(preset ? preset.description : 'No preset selected. Existing custom settings stay active.')
             .addDropdown(dropdown => dropdown.addOptions(options).setValue(currentPreset)
                 .onChange(value => this.store('briefingPreset', value as BriefingPresetId, true)))
             .addButton(button => button
                 .setButtonText('Apply preset')
-                .setCta()
                 .onClick(async () => {
                     await this.applyBriefingPreset(this.config.briefingPreset || 'none');
                 }));
+        presetSetting.settingEl.dataset.setting = 'briefingPreset';
 
         if (preset) {
             section.createEl('p', {
-                text: `Apply preset changes: topics (${preset.topics.join(', ')}), output style (${preset.outputFormat}), analysis (${preset.enableAnalysisContext ? 'on' : 'off'}), template (${preset.templateType}), and briefing focus. Preserves API keys, providers, schedule, archive folder, language, RSS feeds, retention, metadata, and cache.`,
-                cls: 'settings-section-description'
+                text: `Topics: ${preset.topics.join(', ')}. Output: ${preset.outputFormat}. Analysis: ${preset.enableAnalysisContext ? 'on' : 'off'}. Template: ${preset.templateType}.`,
+                cls: 'dnb-settings-note'
             });
         }
     }
 
     private renderPipeline(containerEl: HTMLElement): void {
-        const section = this.createSection(containerEl, 'News Pipeline', 'Choose your news retrieval and summarization pipeline');
+        const section = this.createSection(containerEl, 'News pipeline');
 
         this.addDropdown(section, 'pipelineMode', 'Pipeline mode',
             'Modular: pick a news source + AI summarizer independently. Agentic: a single provider handles both search and summarization.',
-            { modular: 'Modular (News Source + Summarizer)', agentic: 'Agentic (Unified Provider)' }, true);
+            { modular: 'Modular', agentic: 'Agentic' }, true);
 
         if (this.config.pipelineMode === 'modular') {
             this.addDropdown(section, 'newsSource', 'News source', 'Where to retrieve news articles from',
-                { google: 'Google Search (legacy; ends 2027-01-01)', rss: 'RSS Feeds', perplexity: 'Perplexity Search' }, true);
+                { google: 'Google Search', rss: 'RSS Feeds', perplexity: 'Perplexity Search' }, true);
             this.addDropdown(section, 'summarizer', 'AI summarizer', 'AI model used to summarize retrieved articles',
                 { gemini: 'Gemini', gpt: 'GPT', grok: 'Grok', claude: 'Claude', openrouter: 'OpenRouter' }, true);
         } else {
@@ -234,10 +282,8 @@ export class DailyNewsSettingTab extends PluginSettingTab {
         }
     }
 
-    private renderApi(containerEl: HTMLElement): void {
-        const section = this.createSection(containerEl, 'API Configuration', 'Configure API keys for your selected pipeline');
-        const { pipelineMode, newsSource } = this.config;
-
+    private renderLegacyKeys(containerEl: HTMLElement): void {
+        const section = this.createSection(containerEl, 'Maintenance');
         new Setting(section)
             .setName('Migrate legacy API keys')
             .setDesc('If you installed this plugin before v1.11.4 and have raw API keys stored in data.json, click to move them into Obsidian SecretStorage.')
@@ -252,10 +298,15 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                         new Notice('No legacy API keys found to migrate.');
                     }
                 }));
+    }
+
+    private renderApi(containerEl: HTMLElement): void {
+        const section = this.createSection(containerEl, 'Connections');
+        const { pipelineMode, newsSource } = this.config;
 
         if (pipelineMode === 'modular' && newsSource === 'google') {
             this.addSubheading(section, 'Google Search API (legacy)');
-            section.createEl('p', { text: 'Closed to new customers; service ends January 1, 2027. Switch News source to Perplexity Search or RSS, or use an agentic provider. Your existing configuration is preserved.' });
+            section.createEl('p', { text: 'Closed to new customers. Service ends January 1, 2027.', cls: 'dnb-settings-note' });
             this.addApiKeySetting(section, 'Select the Google Custom Search API key from Obsidian Secret Storage', 'googleSearchApiKey');
             this.addText(section, 'googleSearchEngineId', 'Search engine ID', 'Your Google Custom Search Engine ID', 'Enter search engine ID');
         }
@@ -266,13 +317,8 @@ export class DailyNewsSettingTab extends PluginSettingTab {
         }
 
         if (pipelineMode === 'modular' && newsSource === 'rss') {
-            this.addSubheading(section, 'RSS Feeds');
-            section.createEl('p', {
-                text: 'Add RSS feed URLs (one per line). The plugin will fetch news from these feeds and filter by topic.',
-                cls: 'setting-item-description'
-            });
-
             new Setting(section)
+                .setClass('dnb-settings-stacked')
                 .setName('RSS feed URLs')
                 .setDesc('Enter RSS feed URLs, one per line')
                 .addTextArea(text => {
@@ -280,7 +326,6 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                         .setValue(this.config.rssFeeds.join('\n'))
                         .onChange(value => this.store('rssFeeds', value.split('\n').map(line => line.trim()).filter(line => line.length > 0)));
                     text.inputEl.rows = 6;
-                    text.inputEl.addClass('full-width-input');
                 });
         }
 
@@ -296,7 +341,7 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                 this.addText(section, model.model, 'Model', `Enter the model ID to use. Leave blank to use the default (${defaultModel}).`, model.placeholder, true);
             }
             if (kind === 'gemini') {
-                section.createEl('p', { text: 'Free API tier: Gemini 3.8 Flash supports text summaries, but Google Search grounding requires billing. The agentic default remains Gemini 2.5 Flash: free Search is limited to eligible existing users and project quotas. New free users: choose RSS + Gemini with the Model field blank. You can enter a newer model for agentic search if billing is enabled. AI Studio chat access does not guarantee API tool access.' });
+                section.createEl('p', { text: 'For free text summaries, choose RSS + Gemini and leave Model blank. Agentic search requires an eligible Gemini project and may require billing.', cls: 'dnb-settings-note' });
             }
         }
 
@@ -308,15 +353,18 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                 .onClick(async () => {
                     btn.setButtonText('Testing…');
                     btn.setDisabled(true);
-                    const result = await this.testAIConnection();
-                    btn.setButtonText('Test');
-                    btn.setDisabled(false);
-                    new Notice(result.success ? `✓ ${result.message}` : `✗ ${result.message}`, 6000);
+                    try {
+                        const result = await this.testAIConnection();
+                        new Notice(result.success ? `✓ ${result.message}` : `✗ ${result.message}`, 6000);
+                    } finally {
+                        btn.setButtonText('Test');
+                        btn.setDisabled(false);
+                    }
                 }));
     }
 
     private renderNews(containerEl: HTMLElement): void {
-        const section = this.createSection(containerEl, 'News Configuration', 'Configure news topics, language, and output preferences');
+        const section = this.createSection(containerEl, 'Content');
         const { pipelineMode, newsSource } = this.config;
 
         const languages: Record<string, string> = {};
@@ -324,6 +372,7 @@ export class DailyNewsSettingTab extends PluginSettingTab {
         this.addDropdown(section, 'language', 'Language', 'Language for news content and UI elements', languages);
 
         new Setting(section)
+            .setClass('dnb-settings-stacked')
             .setName('Topics')
             .setDesc('News topics to follow (comma-separated)')
             .addText(text => text
@@ -331,8 +380,8 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                 .setValue(this.config.topics.join(', '))
                 .onChange(value => this.store('topics', value.split(',').map(t => t.trim()).filter(t => t.length > 0))));
 
-        this.addDropdown(section, 'outputFormat', 'Output style', 'Choose level of detail for news summaries',
-            { detailed: 'Detailed - with analysis', concise: 'Concise - just facts' });
+        this.addDropdown(section, 'outputFormat', 'Output style', 'Detailed summaries can include analysis. Concise summaries focus on facts.',
+            { detailed: 'Detailed', concise: 'Concise' });
         this.addToggle(section, 'enableAnalysisContext', 'Enable analysis & context', 'Include analytical section in detailed news summaries');
         this.addSlider(section, 'resultsPerTopic', 'News items per topic', 'Maximum number of news items to include per topic', 3, 15, 1);
 
@@ -361,7 +410,7 @@ export class DailyNewsSettingTab extends PluginSettingTab {
         this.addSlider(section, 'maxSearchCalls', 'Maximum search calls (where supported)', '', 1, 10, 1);
         this.addSlider(section, 'requestTimeoutSeconds', 'Request timeout (seconds)', '', 30, 300, 30);
         this.addSlider(section, 'requestRetries', 'Retries for throttling/server errors', '', 0, 2, 1);
-        section.createEl('p', { text: 'Google grounding and Grok may not honor a hard search-count limit. Retries can incur additional usage. HTTP timeouts stop waiting but cannot cancel Obsidian transport requests. No automatic provider/model fallback is used.' });
+        section.createEl('p', { text: 'Google grounding and Grok may exceed the search count. Timed-out requests can still run, and retries can add to provider usage.', cls: 'dnb-settings-note' });
         this.addToggle(section, 'showUsage', 'Show reported API usage in notes',
             'Shows returned token/search counts for generation calls. Missing provider counts, retriever calls and failed/retried calls may not be included; this is not a bill estimate.');
     }
@@ -375,10 +424,10 @@ export class DailyNewsSettingTab extends PluginSettingTab {
         new Setting(section)
             .setName('Schedule time')
             .setDesc('When to generate daily news (24-hour format, e.g., 08:00)')
-            .addText(text => text
-                .setPlaceholder('HH:MM')
-                .setValue(this.config.scheduleTime)
-                .onChange(async (value) => {
+            .addText(text => {
+                text.setPlaceholder('HH:MM').setValue(this.config.scheduleTime);
+                text.inputEl.addEventListener('change', async () => {
+                    const value = text.getValue();
                     const isValid = /^([01]\d|2[0-3]):([0-5]\d)$/.test(value);
                     if (!isValid) {
                         new Notice('Invalid time format. Please use HH:MM (e.g., 08:00).', 4000);
@@ -386,22 +435,25 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                         return;
                     }
                     await this.store('scheduleTime', value);
-                }));
+                });
+            });
 
         this.addText(section, 'archiveFolder', 'Archive folder', 'Folder to store daily news notes', 'News Archive');
 
         new Setting(section)
-            .setName('Organize notes into monthly folders')
-            .setDesc('Daily news notes are automatically organized into monthly subfolders (YYYY-MM). Click below to reorganize existing notes.')
+            .setName('Reorganize existing notes')
+            .setDesc('Move existing daily news notes into monthly subfolders (YYYY-MM).')
             .addButton(button => button
-                .setButtonText('Reorganize existing notes')
-                .setTooltip('Move existing daily news files into monthly subfolders')
+                .setButtonText('Reorganize')
                 .onClick(async () => {
                     button.setDisabled(true);
-                    button.setButtonText('Reorganizing...');
-                    await this.plugin.reorganizeExistingNotes();
-                    button.setDisabled(false);
-                    button.setButtonText('Reorganize existing notes');
+                    button.setButtonText('Moving…');
+                    try {
+                        await this.plugin.reorganizeExistingNotes();
+                    } finally {
+                        button.setButtonText('Reorganize');
+                        button.setDisabled(false);
+                    }
                 }));
 
         this.addToggle(section, 'enableNotifications', 'Enable notifications', 'Show progress and result notifications when news is generated');
@@ -414,14 +466,16 @@ export class DailyNewsSettingTab extends PluginSettingTab {
             .setName('Delete old notes now')
             .setDesc('Manually delete notes older than the retention period')
             .addButton(button => button
-                .setButtonText('Delete old notes')
-                .setTooltip('Delete news notes older than the configured retention period')
+                .setButtonText('Delete')
                 .onClick(async () => {
                     button.setDisabled(true);
-                    button.setButtonText('Deleting...');
-                    await this.plugin.deleteOldNewsNotes();
-                    button.setDisabled(false);
-                    button.setButtonText('Delete old notes');
+                    button.setButtonText('Deleting…');
+                    try {
+                        await this.plugin.deleteOldNewsNotes();
+                    } finally {
+                        button.setButtonText('Delete');
+                        button.setDisabled(false);
+                    }
                 }));
     }
 
@@ -449,7 +503,7 @@ export class DailyNewsSettingTab extends PluginSettingTab {
 
         const infoEl = content.createDiv('template-placeholder-info');
         if (intro) {
-            infoEl.createEl('p', { text: intro, cls: 'settings-section-description' });
+            infoEl.createEl('p', { text: intro });
         }
 
         TemplateEngine.getPlaceholderInfo().forEach(category => {
@@ -468,10 +522,12 @@ export class DailyNewsSettingTab extends PluginSettingTab {
     private renderTemplate(containerEl: HTMLElement): void {
         const section = this.createSection(containerEl, 'Template Configuration', 'Customize the format of your daily news notes');
 
-        this.addDropdown(section, 'templateType', 'Template type', 'Choose a template style for your daily news notes', { ...TEMPLATE_DESCRIPTIONS }, true);
+        this.addDropdown(section, 'templateType', 'Template type', TEMPLATE_DESCRIPTIONS[this.config.templateType],
+            { default: 'Default', minimal: 'Minimal', detailed: 'Detailed', custom: 'Custom', file: 'From file' }, true);
 
         if (this.config.templateType === 'custom') {
             new Setting(section)
+                .setClass('dnb-settings-stacked')
                 .setName('Custom template')
                 .setDesc('Define your own template using placeholders')
                 .addTextArea(text => {
@@ -479,7 +535,6 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                         .setValue(this.config.customTemplate)
                         .onChange(value => this.store('customTemplate', value));
                     text.inputEl.rows = 12;
-                    text.inputEl.cols = 50;
                     return text;
                 });
 
@@ -496,7 +551,10 @@ export class DailyNewsSettingTab extends PluginSettingTab {
         if (this.config.templateType === 'file') {
             this.addText(section, 'templateFilePath', 'Template file path', 'Path to your template note (e.g., "Templates/Daily News.md")', 'Templates/Daily News.md');
 
-            const copyExampleSetting = new Setting(section)
+            const example = section.createEl('details', { cls: 'dnb-settings-details' });
+            example.createEl('summary', { text: 'Template file example' });
+            const exampleContent = example.createDiv('dnb-settings-details-content');
+            new Setting(exampleContent)
                 .setName('Copy template example')
                 .setDesc('Copy a template file example to clipboard')
                 .addButton(button => button
@@ -506,10 +564,7 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                         new Notice('Template example copied to clipboard!', 3000);
                     }));
 
-            // Display the example directly below the copy button
-            const previewEl = section.createDiv({ cls: 'template-preview' });
-            previewEl.setText(TEMPLATE_FILE_EXAMPLE);
-            copyExampleSetting.settingEl.insertAdjacentElement('afterend', previewEl);
+            exampleContent.createEl('pre', { text: TEMPLATE_FILE_EXAMPLE, cls: 'template-preview' });
 
             new Setting(section)
                 .setName('Validate template file')
@@ -530,23 +585,13 @@ export class DailyNewsSettingTab extends PluginSettingTab {
     }
 
     private renderAdvanced(containerEl: HTMLElement): void {
-        const section = this.createSection(containerEl, 'Advanced Configuration', 'Advanced settings for fine-tuning');
         const { pipelineMode, newsSource } = this.config;
 
-        new Setting(section)
-            .setName('Show advanced settings')
-            .setDesc('Toggle advanced configuration options')
-            .addToggle(toggle => toggle
-                .setValue(this.showAdvanced)
-                .onChange(value => {
-                    this.showAdvanced = value;
-                    this.display();
-                }));
-
-        if (!this.showAdvanced) return;
-
         if (pipelineMode === 'modular' && newsSource === 'google') {
-            this.addSubheading(section, 'Search Optimization');
+            const section = this.createSection(containerEl, 'Google search optimization');
+            if (this.modelKind !== 'gemini') {
+                this.addApiKeySetting(section, 'Gemini key for query generation and relevance scoring', 'geminiApiKey');
+            }
 
             new Setting(section)
                 .setName('Use AI for search queries')
@@ -555,7 +600,7 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                     .setValue(this.config.useAIForQueries)
                     .onChange(async (value) => {
                         if (value && !this.config.geminiApiKey) {
-                            new Notice('AI search query generation requires a Gemini API key. Please add it in the API Keys section.', 6000);
+                            new Notice('Select a Gemini API key to use AI query generation.', 6000);
                         }
                         await this.store('useAIForQueries', value);
                     }));
@@ -564,6 +609,7 @@ export class DailyNewsSettingTab extends PluginSettingTab {
 
             if (this.config.useAIJudge) {
                 new Setting(section)
+                    .setClass('dnb-settings-stacked')
                     .setName('Custom AI judge prompt')
                     .setDesc('Optional: Custom prompt for AI news evaluation (use {{NEWS_TEXT}} and {{TOPIC}} as placeholders)')
                     .addTextArea(text => text
@@ -571,8 +617,6 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                         .setValue(this.config.aiJudgePrompt || '')
                         .onChange(value => this.store('aiJudgePrompt', value)));
             }
-
-            this.addSubheading(section, 'Cache Management');
 
             new Setting(section)
                 .setName('Clear query cache')
@@ -588,15 +632,15 @@ export class DailyNewsSettingTab extends PluginSettingTab {
         }
 
         // Daily topic cache (available for all providers)
-        this.addSubheading(section, 'Content Cache');
-        this.addToggle(section, 'dailyTopicCacheEnabled', 'Enable content cache',
+        const cache = this.createSection(containerEl, 'Content cache');
+        this.addToggle(cache, 'dailyTopicCacheEnabled', 'Enable content cache',
             'Cache daily news content to avoid redundant API calls when regenerating for the same day');
 
         // Count cache entries for current provider
         const currentProvider = NewsProviderFactory.getProviderKey(this.config);
         const providerCacheKeys = Object.keys(this.config.dailyTopicCache).filter(key => key.includes(`_${currentProvider}_`));
 
-        new Setting(section)
+        new Setting(cache)
             .setName('Clear daily topic cache')
             .setDesc(`Clear cached daily news topics for current provider (${providerCacheKeys.length} topics cached)`)
             .addButton(button => button
@@ -611,7 +655,7 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                     this.display();
                 }));
 
-        this.addSubheading(section, 'Custom Prompts');
+        const section = this.createSection(containerEl, 'Custom prompts');
         this.addToggle(section, 'useCustomPrompt', 'Use custom AI prompt', 'Enable to use your own custom AI prompt for summarization', true);
 
         if (this.config.useCustomPrompt) {
@@ -620,6 +664,7 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                 : ' For agentic providers, this is used as the main instruction (e.g. "What is the latest news on {{TOPIC}}?")');
 
             new Setting(section)
+                .setClass('dnb-settings-stacked')
                 .setName('Custom AI prompt')
                 .setDesc(customPromptDesc)
                 .addTextArea(text => {
@@ -631,17 +676,5 @@ export class DailyNewsSettingTab extends PluginSettingTab {
                 });
         }
 
-        this.addSubheading(section, 'Manual Actions');
-
-        new Setting(section)
-            .setName('Generate news now')
-            .setDesc('Manually trigger news generation')
-            .addButton(button => button
-                .setButtonText('Generate')
-                .setCta()
-                .onClick(async () => {
-                    new Notice('Generating news...');
-                    await this.plugin.generateDailyNews();
-                }));
     }
 }

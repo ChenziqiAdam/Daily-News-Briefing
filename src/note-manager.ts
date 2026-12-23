@@ -38,17 +38,15 @@ export async function reorganizeExistingNotes(app: App, settings: DailyNewsSetti
 
         for (const file of files) {
             try {
-                // Extract date from filename (format: "Daily News - YYYY-MM-DD.md")
-                const dateMatch = file.name.match(/Daily News - (\d{4}-\d{2}-\d{2})\.md/);
+                const noteDate = newsNoteDate(file.name);
 
-                if (!dateMatch) {
+                if (!noteDate) {
                     console.warn(`Skipping file with unexpected format: ${file.name}`);
                     skipped++;
                     continue;
                 }
 
-                const dateStr = dateMatch[1];
-                const yearMonth = dateStr.substring(0, 7); // Extract YYYY-MM
+                const yearMonth = noteDate.substring(0, 7);
                 const monthlyFolder = `${archiveFolder}/${yearMonth}`;
                 const newPath = `${monthlyFolder}/${file.name}`;
 

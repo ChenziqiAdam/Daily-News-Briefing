@@ -77,13 +77,13 @@ Request limits cover output tokens, timeout, bounded retries, and search counts 
 ## Troubleshooting
 
 **No news generated?**
-- Use the **Test Connection** button in API Configuration settings to verify your key and model
+- Use **Test** under **Providers → Connections** to verify your key and model
 - Verify API keys (no extra spaces)
 - Check topics are configured
 - Try manual generation to see errors
 
 **API errors?**
-- Use the **Test Connection** button to identify the exact error
+- Use **Test** under **Providers → Connections** to identify the exact error
 - Check API key validity
 - Verify account has credits/quota
 - Check [full documentation](https://chenziqiadam.github.io/Daily-News-Briefing/docs/usage.html#troubleshooting)
@@ -94,6 +94,13 @@ Push a version tag such as `1.13.4` to run the automated tests, build and GitHub
 See [release instructions](docs/releasing.md) for preparation and failure recovery.
 
 ## Changelog
+
+### v1.13.5
+- Organize settings into Briefing, Providers, Notes & schedule, and Advanced, with responsive layouts and a Generate now button.
+- Fetch shared RSS feeds once per run, parse RSS, RDF, and Atom feeds, and improve topic matching.
+- Process up to three topics at a time while keeping the configured order in the briefing.
+- Make up to three scheduled attempts when all topics fail, and keep successful topic caches in a separate file.
+- Improve legacy settings migration, translated note output, custom templates, and organization of retry notes.
 
 ### v1.13.4
 - Refresh model defaults with a one-time migration; retain custom model IDs.

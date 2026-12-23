@@ -24,6 +24,7 @@ export default class DailyNewsPlugin extends Plugin {
     settings!: DailyNewsSettings;
     private generationPromise: Promise<string | null> | null = null;
     private scheduled = { date: '', attempts: 0, nextAt: 0 };
+    private topicCacheNeedsMigration = false;
 
     /** Returns a copy of settings with secret IDs resolved to actual key values. */
     resolveSecrets(): DailyNewsSettings {
@@ -133,7 +134,7 @@ export default class DailyNewsPlugin extends Plugin {
     async saveSettings() {
         // The topic cache is large and device-specific; it lives in cache.json, not data.json.
         const persisted: Partial<DailyNewsSettings> = { ...this.settings };
-        delete persisted.dailyTopicCache;
+        if (!this.topicCacheNeedsMigration) delete persisted.dailyTopicCache;
         await this.saveData(persisted);
     }
 
@@ -142,30 +143,36 @@ export default class DailyNewsPlugin extends Plugin {
         return `${dir}/cache.json`;
     }
 
-    async saveTopicCache() {
+    async saveTopicCache(): Promise<boolean> {
         try {
             await this.app.vault.adapter.write(this.topicCachePath, JSON.stringify(this.settings.dailyTopicCache));
+            this.topicCacheNeedsMigration = false;
+            return true;
         } catch (error) {
             console.error('Failed to save the daily topic cache:', error);
+            return false;
         }
     }
 
     /** Loads cache.json; a cache still stored in data.json by older versions is moved over once. */
     private async loadTopicCache(legacyCache: unknown) {
+        this.settings.dailyTopicCache = this.isTopicCache(legacyCache) ? legacyCache : {};
         try {
             if (await this.app.vault.adapter.exists(this.topicCachePath)) {
                 const cache: unknown = JSON.parse(await this.app.vault.adapter.read(this.topicCachePath));
-                this.settings.dailyTopicCache = cache && typeof cache === 'object' && !Array.isArray(cache)
-                    ? cache as DailyNewsSettings['dailyTopicCache'] : {};
+                if (this.isTopicCache(cache)) this.settings.dailyTopicCache = cache;
             }
         } catch (error) {
             console.error('Ignoring unreadable daily topic cache:', error);
-            this.settings.dailyTopicCache = {};
         }
         if (legacyCache !== undefined) {
-            await this.saveTopicCache();
-            await this.saveSettings();
+            this.topicCacheNeedsMigration = true;
+            if (await this.saveTopicCache()) await this.saveSettings();
         }
+    }
+
+    private isTopicCache(cache: unknown): cache is DailyNewsSettings['dailyTopicCache'] {
+        return !!cache && typeof cache === 'object' && !Array.isArray(cache);
     }
 
     private dailyNotePath(date: string): string {
@@ -204,6 +211,7 @@ export default class DailyNewsPlugin extends Plugin {
             this.scheduled.attempts = SCHEDULE_MAX_ATTEMPTS;
             return;
         }
+        if (this.generationPromise || now.getTime() < this.scheduled.nextAt) return;
         // A missing configuration cannot be fixed by retrying; report it once per day.
         if (!NewsProviderFactory.validateProviderConfig(this.resolveSecrets())) this.scheduled.attempts = SCHEDULE_MAX_ATTEMPTS;
         else this.scheduled.attempts++;
